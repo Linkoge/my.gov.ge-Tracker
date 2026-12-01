@@ -1,4 +1,5 @@
-import { mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
+import { mkdir, open, readFile, rename, stat, unlink } from 'node:fs/promises';
+import { unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
@@ -14,14 +15,19 @@ export class StateStore {
     await mkdir(this.dataDir, { recursive: true, mode: 0o700 });
     const path = join(this.dataDir, 'tracker.lock');
     let handle;
-    try { handle = await open(path, 'wx', 0o600); }
-    catch (error) {
-      if (error.code === 'EEXIST') throw new Error('Tracker data directory is locked; another check may be running (see README for stale locks)');
-      throw error;
+    for (let attempt = 0; ; attempt++) {
+      try { handle = await open(path, 'wx', 0o600); break; }
+      catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+        if (attempt === 0 && await reclaimStaleLock(path)) continue;
+        throw new Error('Tracker data directory is locked; another check may be running (see README for stale locks)');
+      }
     }
     try { await handle.writeFile(`${process.pid}\n`); }
     catch (error) { await handle.close(); await unlink(path); throw error; }
-    return async () => { await handle.close(); await unlink(path); };
+    const onExit = () => { try { unlinkSync(path); } catch {} };
+    process.once('exit', onExit);
+    return async () => { process.removeListener('exit', onExit); await handle.close(); await unlink(path); };
   }
 
   async read() {
@@ -101,3 +107,25 @@ export class StateStore {
 const isMap = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 const validDate = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(value) && Number.isFinite(Date.parse(value));
 const nullableDate = value => value === null || validDate(value);
+
+export const LOCK_EMPTY_STALE_MS = 10 * 60 * 1000;
+export const LOCK_MAX_AGE_MS = 30 * 60 * 1000;
+
+// Removes tracker.lock when its owner is gone (dead PID), it is empty/unparseable and old,
+// or it is older than any plausible check (guards against PID reuse). Returns true if removed.
+async function reclaimStaleLock(path) {
+  let age, text;
+  try {
+    age = Date.now() - (await stat(path)).mtimeMs;
+    text = await readFile(path, 'utf8');
+  } catch (error) { return error.code === 'ENOENT'; }
+  const pid = /^\d+$/.test(text.trim()) ? Number(text.trim()) : null;
+  let stale = age > LOCK_MAX_AGE_MS;
+  if (!stale && pid === null) stale = age > LOCK_EMPTY_STALE_MS;
+  if (!stale && pid !== null) {
+    try { process.kill(pid, 0); } catch (error) { stale = error.code === 'ESRCH'; }
+  }
+  if (!stale) return false;
+  try { await unlink(path); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  return true;
+}

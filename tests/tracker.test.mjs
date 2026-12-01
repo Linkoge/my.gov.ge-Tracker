@@ -486,3 +486,26 @@ test('status write failures are logged and isolated to their target', async t =>
   assert.ok(h.errors.some(message => /Could not record check status.*disk unavailable/.test(message)));
   assert.equal((await h.store.readStatus())[targetKey(other)].ok, true);
 });
+
+test('stale lock handling: dead PID reclaimed, live PID blocks, old empty lock reclaimed', async () => {
+  const { mkdtemp, writeFile, utimes, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = await mkdtemp(join(tmpdir(), 'lock-'));
+  const lockPath = join(dir, 'tracker.lock');
+  try {
+    await writeFile(lockPath, '2147483646\n');
+    await (await new StateStore(dir).lock())();
+    await writeFile(lockPath, `${process.pid}\n`);
+    await assert.rejects(new StateStore(dir).lock(), /locked/);
+    await writeFile(lockPath, '');
+    await assert.rejects(new StateStore(dir).lock(), /locked/);
+    const old = new Date(Date.now() - 11 * 60 * 1000);
+    await utimes(lockPath, old, old);
+    await (await new StateStore(dir).lock())();
+    await writeFile(lockPath, `${process.pid}\n`);
+    const older = new Date(Date.now() - 31 * 60 * 1000);
+    await utimes(lockPath, older, older);
+    await (await new StateStore(dir).lock())();
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
